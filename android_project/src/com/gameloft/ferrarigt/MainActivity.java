@@ -6,14 +6,22 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Rect;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
-import java.util.concurrent.atomic.AtomicBoolean;
+import android.util.Log;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.Toast;
+
+import java.lang.reflect.Field;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.microedition.lcdui.Display;
 import javax.microedition.lcdui.Displayable;
@@ -21,6 +29,17 @@ import javax.microedition.lcdui.Graphics;
 import javax.microedition.midlet.MIDlet;
 
 public class MainActivity extends Activity {
+    // The 480x800 game buffer reserves its bottom 160 pixels for the legacy keypad.
+    private static final int PLAYFIELD_HEIGHT = 640;
+    private static final int ACTIVE_RACE = 95;
+    private static final int[] RACE_WIN_KEYS = {
+        javax.microedition.lcdui.Canvas.KEY_NUM1,
+        javax.microedition.lcdui.Canvas.KEY_NUM3,
+        javax.microedition.lcdui.Canvas.KEY_NUM7,
+        javax.microedition.lcdui.Canvas.KEY_NUM9,
+        javax.microedition.lcdui.Canvas.KEY_STAR,
+    };
+    private static final int CHEAT_KEY_HOLD_MS = 160;
     private MIDlet midlet;
     private GameView gameView;
     private boolean wasPaused = false;
@@ -31,6 +50,12 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams window = getWindow().getAttributes();
+            window.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(window);
+        }
         hideSystemUI();
 
         Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
@@ -59,7 +84,22 @@ public class MainActivity extends Activity {
         renderHandler = new Handler(renderThread.getLooper());
 
         gameView = new GameView(this);
-        setContentView(gameView);
+        FrameLayout content = new FrameLayout(this);
+        content.setBackgroundColor(Color.BLACK);
+        FrameLayout.LayoutParams gameParams = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+        content.addView(gameView, gameParams);
+
+        Button cheatButton = new Button(this);
+        cheatButton.setText("Cheat");
+        cheatButton.setFocusable(false);
+        cheatButton.setContentDescription("Cheat: menangkan balapan");
+        cheatButton.setOnClickListener(view -> winRace());
+        FrameLayout.LayoutParams cheatParams = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, dp(48), Gravity.TOP | Gravity.RIGHT);
+        cheatParams.setMargins(dp(8), dp(4), dp(8), 0);
+        content.addView(cheatButton, cheatParams);
+        setContentView(content);
 
         javax.microedition.lcdui.Canvas.setRepaintCallback(new Runnable() {
             public void run() { gameView.requestAsyncRender(); }
@@ -96,6 +136,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        gameView.releaseTouch();
         super.onPause();
         wasPaused = true;
         if (midlet != null) {
@@ -129,6 +170,55 @@ public class MainActivity extends Activity {
             | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
             | View.SYSTEM_UI_FLAG_FULLSCREEN
         );
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private void winRace() {
+        Displayable current = Display.getDisplay(midlet).getCurrent();
+        if (current == null || !"h".equals(current.getClass().getName())) {
+            return;
+        }
+        try {
+            Field raceState = null;
+            for (Field field : current.getClass().getDeclaredFields()) {
+                if (field.getName().equals("O") && field.getType() == int.class) {
+                    raceState = field;
+                    break;
+                }
+            }
+            if (raceState == null) {
+                throw new NoSuchFieldException("Race state");
+            }
+            raceState.setAccessible(true);
+            if (raceState.getInt(null) != ACTIVE_RACE) {
+                Toast.makeText(this, "Cheat Menang tersedia saat balapan.", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (!gameView.sendingCheat) {
+                gameView.releaseTouch();
+                gameView.sendingCheat = true;
+                sendRaceWinKey((javax.microedition.lcdui.Canvas) current, 0);
+            }
+        } catch (ReflectiveOperationException e) {
+            Log.e("FerrariGT", "Cannot access race cheat", e);
+            Toast.makeText(this, "Cheat tidak tersedia.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void sendRaceWinKey(javax.microedition.lcdui.Canvas canvas, int index) {
+        if (index == RACE_WIN_KEYS.length || wasPaused || isFinishing() || isDestroyed()) {
+            gameView.sendingCheat = false;
+            return;
+        }
+        int key = RACE_WIN_KEYS[index];
+        canvas.doKeyPressed(key);
+        gameView.postDelayed(() -> {
+            canvas.doKeyReleased(key);
+            gameView.postDelayed(() -> sendRaceWinKey(canvas, index + 1), 50);
+        }, CHEAT_KEY_HOLD_MS);
     }
 
     @Override
@@ -188,6 +278,13 @@ public class MainActivity extends Activity {
             Bitmap.Config.ARGB_8888);
         private final Canvas offCanvas = new Canvas(offscreen);
         private final Graphics j2meGraphics = new Graphics(offCanvas);
+        private final Rect playfield = new Rect(0, 0, offscreen.getWidth(), PLAYFIELD_HEIGHT);
+        private final Rect viewport = new Rect();
+        private boolean sendingCheat;
+        private int touchId = MotionEvent.INVALID_POINTER_ID;
+        private int touchX;
+        private int touchY;
+        private javax.microedition.lcdui.Canvas touchCanvas;
 
         public GameView(Context context) {
             super(context);
@@ -223,34 +320,63 @@ public class MainActivity extends Activity {
         }
 
         @Override
+        protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+            viewport.set(0, 0, width, height);
+        }
+
+        @Override
         protected void onDraw(Canvas canvas) {
-            Rect src = new Rect(0, 0,
-                javax.microedition.lcdui.Canvas.VIRTUAL_WIDTH,
-                640);
-            Rect dst = new Rect(0, 0, getWidth(), getHeight());
             synchronized (renderLock) {
-                canvas.drawBitmap(offscreen, src, dst, null);
+                canvas.drawBitmap(offscreen, playfield, viewport, null);
+            }
+        }
+
+        private void updateTouch(float x, float y) {
+            touchX = Math.max(0, Math.min(offscreen.getWidth() - 1,
+                (int) ((x - viewport.left) * offscreen.getWidth() / viewport.width())));
+            touchY = Math.max(0, Math.min(playfield.height() - 1,
+                (int) ((y - viewport.top) * playfield.height() / viewport.height())));
+        }
+
+        private void releaseTouch() {
+            if (touchCanvas != null) {
+                touchCanvas.doPointerReleased(touchX, touchY);
+                touchCanvas = null;
+                touchId = MotionEvent.INVALID_POINTER_ID;
             }
         }
 
         @Override
         public boolean onTouchEvent(MotionEvent event) {
-            Displayable d = Display.getDisplay(midlet).getCurrent();
-            if (!(d instanceof javax.microedition.lcdui.Canvas)) return true;
-            javax.microedition.lcdui.Canvas jc = (javax.microedition.lcdui.Canvas) d;
-
+            if (sendingCheat) {
+                return true;
+            }
             int action = event.getActionMasked();
-            float x = event.getX();
-            float y = event.getY();
-            int vx = (int) (x * javax.microedition.lcdui.Canvas.VIRTUAL_WIDTH / Math.max(1, getWidth()));
-            int vy = (int) (y * 640f / Math.max(1, getHeight()));
-
+            if (action == MotionEvent.ACTION_CANCEL) {
+                releaseTouch();
+                return true;
+            }
             if (action == MotionEvent.ACTION_DOWN) {
-                jc.doPointerPressed(vx, vy);
+                Displayable current = Display.getDisplay(midlet).getCurrent();
+                if (current instanceof javax.microedition.lcdui.Canvas &&
+                    viewport.contains((int) event.getX(), (int) event.getY())) {
+                    touchCanvas = (javax.microedition.lcdui.Canvas) current;
+                    touchId = event.getPointerId(0);
+                    updateTouch(event.getX(), event.getY());
+                    touchCanvas.doPointerPressed(touchX, touchY);
+                }
+                return true;
+            }
+            int index = event.findPointerIndex(touchId);
+            if (touchCanvas == null || index < 0) {
+                return true;
+            }
+            updateTouch(event.getX(index), event.getY(index));
+            if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)
+                && event.getActionIndex() == index) {
+                releaseTouch();
             } else if (action == MotionEvent.ACTION_MOVE) {
-                jc.doPointerDragged(vx, vy);
-            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                jc.doPointerReleased(vx, vy);
+                touchCanvas.doPointerDragged(touchX, touchY);
             }
             return true;
         }

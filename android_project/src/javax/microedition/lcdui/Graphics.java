@@ -249,6 +249,10 @@ public class Graphics {
     }
 
     public void drawRGB(int[] rgbData, int offset, int scanlength, int x, int y, int width, int height, boolean processAlpha) {
+        // The virtual keypad highlight passes a packed buffer with a short row stride.
+        if (scanlength > 0 && scanlength < width && rgbData.length - offset == (long) width * height) {
+            scanlength = width;
+        }
         canvas.drawBitmap(rgbData, offset, scanlength, x, y, width, height, processAlpha, null);
     }
 
